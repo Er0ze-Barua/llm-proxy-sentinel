@@ -1,188 +1,134 @@
 # LLM Proxy Sentinel
 
-A FastAPI-based API gateway for securely routing requests to external LLM providers. The service handles authentication, request validation, response streaming, and background logging while keeping provider API keys hidden from clients.
+A high-performance FastAPI edge gateway for routing requests to external LLM providers with bearer token authentication, Redis sliding-window rate limiting, SHA-256 prompt caching, persistent HTTPX connection pooling, and real-time SSE token streaming.
 
-Designed as a backend infrastructure project, it demonstrates asynchronous API development, streaming responses, connection pooling, dependency injection, and production-oriented service design.
-
-## Key Features
-
-* Secure bearer token authentication
-* Asynchronous request handling with FastAPI
-* Real-time token streaming from external LLM providers
-* Persistent HTTP connection pooling using HTTPX
-* Centralized error handling for upstream API failures
-* Background logging and analytics
-* Environment-based configuration management
-* Modular and maintainable architecture
-
-## Architecture Highlights
-
-### Persistent Connection Pooling
-
-The application creates a single shared `httpx.AsyncClient` during startup using FastAPI's lifespan events.
-
-Instead of opening a new network connection for every request, connections are reused through an internal pool, reducing overhead and improving scalability under concurrent traffic.
-
-### Real-Time Token Streaming
-
-Responses from the upstream LLM provider are streamed back to clients using asynchronous generators.
-
-This enables token-by-token delivery, making the service suitable for chat interfaces and other applications that benefit from real-time response streaming.
-
-### Pre-Stream Error Validation
-
-External API responses are validated before the streaming body begins.
-
-By checking HTTP status codes upfront, provider-side failures such as authentication errors, invalid endpoints, or rate limits can be handled through a centralized exception layer instead of creating broken or partially-open streams.
-
-### Background Analytics & Logging
-
-Request metrics and analytics are processed using FastAPI's `BackgroundTasks`.
-
-This allows logging operations to run after the response has already been sent, keeping client-facing latency unaffected by non-critical processing.
-
-### Dependency-Based Security
-
-Authentication and request validation are implemented through FastAPI dependencies.
-
-This keeps security concerns isolated from transport and business logic, making the codebase easier to maintain, test, and extend.
-
-## Technical Stack
-
-| Component       | Technology        |
-| --------------- | ----------------- |
-| Framework       | FastAPI           |
-| ASGI Server     | Uvicorn           |
-| HTTP Client     | HTTPX (Async)     |
-| Configuration   | Pydantic Settings |
-| Package Manager | uv                |
-
-## Project Structure
-
-```text
-llm-proxy-sentinel/
-│
-├── app/
-│   ├── main.py
-│   ├── routes/
-│   ├── services/
-│   ├── dependencies/
-│   ├── middleware/
-│   └── config/
-│
-├── .env
-├── pyproject.toml
-└── README.md
-```
-
-## Installation
-
-### 1. Clone the Repository
-
-```bash
-git clone https://github.com/Er0ze-Barua/llm-proxy-sentinel.git
-cd llm-proxy-sentinel
-```
-
-### 2. Create a Virtual Environment
-
-```bash
-uv venv
-```
-
-Activate it:
-
-**Linux / macOS**
-
-```bash
-source .venv/bin/activate
-```
-
-**Windows**
-
-```bash
-.venv\Scripts\activate
-```
-
-### 3. Install Dependencies
-
-```bash
-uv pip install fastapi "uvicorn[standard]" httpx pydantic-settings
-```
-
-### 4. Configure Environment Variables
-
-Create a `.env` file in the project root:
-
-```env
-API_BEARER_TOKEN=your-secure-gateway-token
-
-LLM_API_BASE_URL=https://api.together.xyz/v1
-LLM_API_KEY=your-external-provider-key
-```
-
-## Running the Application
-
-Start the development server:
-
-```bash
-uvicorn app.main:app --reload
-```
-
-The API will be available at:
-
-```text
-http://127.0.0.1:8000
-```
-
-Interactive API documentation:
-
-```text
-http://127.0.0.1:8000/docs
-```
-
-## Request Flow
+## Architecture & Request Flow
 
 ```text
 Client Request
        │
        ▼
-Bearer Token Validation
+Bearer Token Validation (401 on invalid/missing token)
        │
        ▼
-FastAPI Gateway
+Redis Sliding-Window Rate Limiter (Sorted Set ZSET -> 429 + Retry-After)
        │
-       ▼
-External LLM Provider
-       │
-       ▼
-Stream Response Back To Client
-       │
-       ▼
-Background Metrics & Logging
+       ├──► POST /v1/proxy/completions ──► SHA-256 Redis Cache Lookup (X-Cache: HIT/MISS)
+       │                                           │ (on MISS)
+       └──► POST /v1/proxy/stream ─────────────────┴──► Shared httpx.AsyncClient Pool
+                                                               │
+                                                               ▼
+                                                 Pre-Stream Status Validation
+                                                               │
+                                                               ▼
+                                                JSON / SSE Stream + Background Metrics
 ```
 
-## Why This Project?
+## Key Engineering Highlights
 
-Frontend applications should never expose provider API keys directly to users.
+* **Sliding-Window Rate Limiting:** Enforces per-token request quotas using Redis sorted sets (`ZREMRANGEBYSCORE`, `ZCARD`, `ZADD`) protected against concurrent burst races, injecting `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `Retry-After` headers across both JSON and streaming responses via HTTP middleware.
+* **SHA-256 Prompt Caching:** Canonicalizes `(model, prompt, temperature)` payloads for non-streaming completions and serves repeated queries directly from Redis (`X-Cache: HIT`) with configurable TTL.
+* **Persistent Connection Pooling:** Initializes a single shared `httpx.AsyncClient` (with upstream `Authorization` headers) and `redis.asyncio` client during FastAPI's `lifespan` cycle to eliminate per-request TCP/TLS handshake overhead.
+* **Pre-Stream Error Validation:** Inspects upstream HTTP status codes before opening an `EventSource` response stream, converting provider failures or transport drops into clean `502`/`5xx` JSON errors rather than broken streams.
+* **Fail-Open Auxiliary Resilience:** Catches transient `RedisError` exceptions in rate-limit and cache paths so an auxiliary cache outage never blocks live gateway traffic.
 
-This gateway acts as a secure middle layer between clients and external LLM providers by:
+## Benchmarks
 
-* Protecting provider credentials
-* Enforcing authentication and validation rules
-* Supporting streaming responses
-* Centralizing logging and monitoring
-* Providing a foundation for rate limiting, caching, and multi-provider routing
+Measured via `scripts/benchmark.py` across the full FastAPI ASGI middleware and dependency pipeline against a simulated 150 ms upstream LLM provider:
 
-## Future Improvements
+| Benchmark Scenario | Metric | Result |
+| :--- | :--- | :--- |
+| **Cold Cache (`X-Cache: MISS`)** | End-to-End Latency | `409.44 ms` |
+| **Warm Cache (`X-Cache: HIT`)** | p50 / p95 Latency | `10.11 ms` / `14.79 ms` (**40.5x faster**) |
+| **Concurrent Load (500 reqs @ 50 workers)** | Throughput & Reliability | **`128.5 RPS`** (`500/500` `200 OK`, 0% errors) |
+| **Sliding-Window Burst (100 simultaneous, quota=60)** | Quota Enforcement | **`60` allowed (`200`) / `40` throttled (`429`)** |
 
-* Rate limiting
-* Request caching
-* Multi-provider support
-* Usage analytics dashboard
-* Observability with OpenTelemetry
-* Containerized deployment with Docker
+## Tech Stack
 
-## License
+| Layer | Technology |
+| :--- | :--- |
+| **API Framework** | FastAPI + Uvicorn (ASGI) |
+| **Upstream HTTP Client** | HTTPX (`AsyncClient` connection pool) |
+| **Rate Limiting & Cache** | Redis (`redis.asyncio`) |
+| **Configuration** | Pydantic Settings |
+| **Testing & Benchmarking** | Pytest, `pytest-asyncio`, `httpx.MockTransport`, `fakeredis` |
+| **Packaging & Runtime** | `uv`, Python 3.12, Docker Compose |
 
-This project is licensed under the MIT License.
+## Project Structure
+
+```text
+llm-proxy-sentinel/
+├── app/
+│   ├── routers/
+│   │   └── proxy.py        # /v1/proxy/completions & /v1/proxy/stream endpoints
+│   ├── config.py           # Pydantic BaseSettings environment configuration
+│   ├── dependencies.py     # HTTPX/Redis lifespan managers, bearer auth, rate limiter
+│   ├── exceptions.py       # Centralized upstream API exception handlers
+│   └── main.py             # FastAPI app entrypoint, lifespan hooks, rate-limit middleware
+├── scripts/
+│   └── benchmark.py        # Async latency, throughput, and rate-limit burst benchmark
+├── tests/
+│   ├── conftest.py         # MockTransport & FakeAsyncRedis test fixtures
+│   └── test_gateway.py     # Offline async tests for auth, cache, rate limits, streaming
+├── Dockerfile
+├── docker-compose.yml
+├── .env.example
+├── pyproject.toml
+├── uv.lock
+└── README.md
+```
+
+## API Endpoints
+
+| Method | Path | Description | Key Response Headers |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/health` | Reports gateway operational status, upstream target, and Redis connectivity. | — |
+| `POST` | `/v1/proxy/completions` | Non-streaming chat completion with SHA-256 Redis response caching. | `X-Cache`, `X-RateLimit-Limit`, `X-RateLimit-Remaining` |
+| `POST` | `/v1/proxy/stream` | Real-time Server-Sent Events (`text/event-stream`) token proxy. | `X-RateLimit-Limit`, `X-RateLimit-Remaining` |
+
+## Quickstart
+
+### 1. Run with Docker Compose (Recommended)
+```bash
+cp .env.example .env
+docker compose up --build
+```
+The gateway runs at `http://localhost:8000` (interactive OpenAPI docs at `http://localhost:8000/docs`).
+
+### 2. Run Locally with `uv`
+```bash
+uv sync
+cp .env.example .env
+uv run uvicorn app.main:app --reload
+```
+
+### 3. Example Request
+```bash
+curl -X POST http://localhost:8000/v1/proxy/completions \
+  -H "Authorization: Bearer your-secure-gateway-token" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "meta-llama/Llama-3-8b-chat-hf",
+    "prompt": "Explain sliding-window rate limiting in two sentences.",
+    "temperature": 0.2
+  }'
+```
+
+### 4. Run Tests & Benchmarks
+Uses `httpx.MockTransport` and `fakeredis` when a local Redis instance is unavailable—no external API keys required:
+```bash
+uv run pytest -v
+uv run python -m scripts.benchmark
+```
+
+## Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `API_BEARER_TOKEN` | `fallback-token` | Gateway bearer token required from clients. |
+| `LLM_API_BASE_URL` | `https://api.together.xyz/v1` | Upstream OpenAI-compatible provider base URL. |
+| `LLM_API_KEY` | `mock-key` | Upstream provider API key injected server-side. |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URI. |
+| `RATE_LIMIT_REQUESTS` | `20` | Maximum requests allowed per sliding window. |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Sliding rate-limit window duration in seconds. |
+| `CACHE_TTL_SECONDS` | `300` | TTL in seconds for cached completion responses. |
