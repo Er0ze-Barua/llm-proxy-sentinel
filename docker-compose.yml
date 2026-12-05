@@ -1,0 +1,33 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: llm_proxy_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: llm_proxy_gateway
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      API_BEARER_TOKEN: ${API_BEARER_TOKEN:-fallback-token}
+      LLM_API_BASE_URL: ${LLM_API_BASE_URL:-https://api.together.xyz/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-mock-key}
+      REDIS_URL: redis://redis:6379/0
+      RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-20}
+      RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-300}
+      PORT: 8000
+    depends_on:
+      redis:
+        condition: service_healthy
