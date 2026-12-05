@@ -5,7 +5,7 @@ class Settings(BaseSettings):
     LLM_API_BASE_URL: str = "https://api.github.com"
     LLM_API_KEY: str = "mock-key"
     REDIS_URL:str = "redis://localhost:6379/0"
-    RATE_LIMIT_REQUEST:int = 20
+    RATE_LIMIT_REQUESTS:int = 20
     RATE_LIMIT_WINDOW_SECONDS: int = 60
     CACHE_TTL_SECONDS: int = 300
 

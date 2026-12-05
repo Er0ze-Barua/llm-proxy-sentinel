@@ -1,25 +1,37 @@
-from fastapi import FastAPI
-from app.config import settings
-from redis.exceptions import RedisError
 from contextlib import asynccontextmanager
-from app.dependencies import client_manager,redis_manager
+
+from fastapi import FastAPI, Request
+from redis.exceptions import RedisError
+
+from app.config import settings
+from app.dependencies import client_manager, redis_manager
 from app.exceptions import ExternalAPIException, external_api_exception_handler
 from app.routers import proxy
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await client_manager.start()
     await redis_manager.start()
-    print("Application startup:HTTP client pool initialized")
     yield
     await redis_manager.stop()
     await client_manager.stop()
-    print("Application shutdown:Http client pool closed")
 
-app = FastAPI(title="LLM proxy sentinel", lifespan = lifespan)
+
+app = FastAPI(title="LLM Proxy Sentinel", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def inject_rate_limit_headers(request: Request, call_next):
+    response = await call_next(request)
+    for header, value in getattr(request.state, "rate_limit_headers", {}).items():
+        response.headers[header] = value
+    return response
+
 
 app.add_exception_handler(ExternalAPIException, external_api_exception_handler)
 app.include_router(proxy.router)
+
 
 @app.get("/health")
 async def health_check():

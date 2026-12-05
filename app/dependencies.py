@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import httpx
 import redis.asyncio as redis
-from fastapi import Depends , HTTPException , Response,Security ,status
+from fastapi import Depends , HTTPException , Request,Security ,status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from redis.exceptions import RedisError
 
@@ -61,7 +61,7 @@ def verify_token(credentials: HTTPAuthorizationCredentials = Security(security))
 
 
 async def rate_limit_guard(
-    response: Response,
+    request: Request,
     token: str = Depends(verify_token),
     cache: redis.Redis | None = Depends(get_redis_client),
 ) -> None:
@@ -76,15 +76,10 @@ async def rate_limit_guard(
     member = f"{now_ms}:{uuid4().hex}"
 
     try:
-        async with cache.pipeline(transaction=True) as pipe:
-            pipe.zremrangebyscore(key, 0, now_ms - window_ms)
-            pipe.zcard(key)
-            pipe.zadd(key, {member: now_ms})
-            pipe.pexpire(key, window_ms)
-            _, current_count, _, _ = await pipe.execute()
+        await cache.zremrangebyscore(key, 0, now_ms - window_ms)
+        current_count = await cache.zcard(key)
 
         if current_count >= limit:
-            await cache.zrem(key, member)
             oldest = await cache.zrange(key, 0, 0, withscores=True)
             retry_after = (
                 max(1, math.ceil(((oldest[0][1] + window_ms) - now_ms) / 1000))
@@ -101,8 +96,13 @@ async def rate_limit_guard(
                 },
             )
 
-        response.headers["X-RateLimit-Limit"] = str(limit)
-        response.headers["X-RateLimit-Remaining"] = str(max(0, limit - current_count - 1))
+        await cache.zadd(key, {member: now_ms})
+        await cache.pexpire(key, window_ms)
+
+        request.state.rate_limit_headers = {
+            "X-RateLimit-Limit": str(limit),
+            "X-RateLimit-Remaining": str(max(0, limit - current_count - 1)),
+        }
     except HTTPException:
         raise
     except RedisError:
