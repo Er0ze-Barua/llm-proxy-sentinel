@@ -3,6 +3,7 @@ import hashlib
 import math
 import time
 from uuid import uuid4
+import asyncio
 
 import httpx
 import redis.asyncio as redis
@@ -59,7 +60,7 @@ def verify_token(credentials: HTTPAuthorizationCredentials = Security(security))
         )
     return credentials.credentials
 
-
+_rate_limit_lock = asyncio.Lock()
 async def rate_limit_guard(
     request: Request,
     token: str = Depends(verify_token),
